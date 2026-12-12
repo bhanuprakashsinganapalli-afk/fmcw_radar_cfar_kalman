@@ -1,0 +1,256 @@
+clc;
+clear;
+close all;
+
+%% ---------------- RADAR PARAMETERS ----------------
+c = 3e8;
+fc = 77e9;
+lambda = c / fc;
+
+range_max = 200;
+range_res = 1;
+
+B = c / (2 * range_res);
+Tchirp = 5.5 * 2 * range_max / c;
+slope = B / Tchirp;
+
+Nd = 64;     % Doppler cells
+Nr = 512;    % Range cells
+
+t = linspace(0, NdTchirp, NrNd);
+PRF = 1 / Tchirp;
+
+%% ---------------- TARGETS (REALISTIC) ----------------
+target_range = [110 70 150];
+target_velocity = [-30 20 -15];   % realistic velocities
+
+%% ---------------- SIGNAL GENERATION ----------------
+Tx = cos(2pi(fct + (slopet.^2)/2));
+Rx = zeros(1,length(t));
+
+for k = 1:length(target_range)
+r_t = target_range(k) + target_velocity(k)t;
+td = 2 * r_t / c;
+Rx = Rx + cos(2pi*(fc*(t-td) + (slope*(t-td).^2)/2));
+end
+
+Mix = Tx .* Rx;
+
+%% ---------------- ADD NOISE ----------------
+snr_value = 12;
+
+signal_power = mean(Mix.^2);
+noise_power = signal_power / (10^(snr_value/10));
+noise = sqrt(noise_power) * randn(size(Mix));
+
+Mix = Mix + noise;
+
+%% ---------------- RESHAPE ----------------
+Mix_reshape = reshape(Mix, [Nr, Nd]);
+
+%% ---------------- RANGE FFT ----------------
+range_fft = fft(Mix_reshape, Nr);
+range_fft = abs(range_fft ./ max(range_fft));
+
+figure;
+plot(range_fft(:,1));
+title('Range FFT');
+xlabel('Range Bin');
+ylabel('Normalized Amplitude');
+grid on;
+
+%% ---------------- RANGE DOPPLER MAP ----------------
+signal_fft2 = fftshift(fft2(Mix_reshape, Nr, Nd));
+RDM = abs(signal_fft2);   % KEEP LINEAR
+
+RDM_half = RDM(1:Nr/2,:);
+
+% Axes
+range_axis = linspace(0, range_max, Nr/2);
+doppler_axis = linspace(-PRF/2, PRF/2, Nd);
+velocity_axis = doppler_axis * lambda / 2;
+
+% Plot (only for visualization)
+RDM_dB = 10*log10(RDM_half + eps);
+
+figure;
+surf(velocity_axis, range_axis, RDM_dB);
+shading interp;
+title('Range Doppler Map');
+xlabel('Velocity (m/s)');
+ylabel('Range (m)');
+view(2);
+colorbar;
+%% ---------------- CLUTTER SUPPRESSION ----------------
+for i = 1:Nr/2
+mean_val = mean(RDM_half(i,:));   % Average across Doppler
+RDM_half(i,:) = RDM_half(i,:) - mean_val;
+end
+
+% Ensure no negative values
+RDM_half = abs(RDM_half);
+%% ---------------- CFAR (LINEAR SCALE) ----------------
+Tr = 8; Td = 4;
+Gr = 4; Gd = 2;
+offset = 5;
+
+[R, D] = size(RDM_half);
+CFAR = zeros(R, D);
+
+for i = Tr+Gr+1 : R-(Tr+Gr)
+for j = Td+Gd+1 : D-(Td+Gd)
+
+noise_level = 0;  
+    count = 0;  
+
+    for p = i-(Tr+Gr):i+(Tr+Gr)  
+        for q = j-(Td+Gd):j+(Td+Gd)  
+            if abs(i-p) > Gr || abs(j-q) > Gd  
+                noise_level = noise_level + RDM_half(p,q);  
+                count = count + 1;  
+            end  
+        end  
+    end  
+
+    threshold = (noise_level / count) * 1.5;  
+
+    if RDM_half(i,j) > threshold  
+        CFAR(i,j) = 1;  
+    end  
+end
+
+end
+
+figure;
+imagesc(velocity_axis, range_axis, CFAR);
+title('CFAR Detection');
+xlabel('Velocity (m/s)');
+ylabel('Range (m)');
+colorbar;
+
+%% ---------------- PEAK DETECTION ----------------
+peak_map = zeros(size(CFAR));
+
+for i = 2:R-1
+for j = 2:D-1
+if CFAR(i,j) == 1
+window = RDM_half(i-1:i+1, j-1:j+1);
+if RDM_half(i,j) == max(window(:))
+peak_map(i,j) = 1;
+end
+end
+end
+end
+
+%% ---------------- EXTRACT TARGETS ----------------
+[row, col] = find(peak_map == 1);
+
+% Sort strongest peaks
+strength = zeros(length(row),1);
+for k = 1:length(row)
+strength(k) = RDM_half(row(k), col(k));
+end
+
+[~, idx] = sort(strength, 'descend');
+top_n = min(3, length(idx));
+
+row = row(idx(1:top_n));
+col = col(idx(1:top_n));
+
+detected_ranges = range_axis(row);
+detected_velocity = velocity_axis(col);
+
+%% ---------------- FINAL OUTPUT ----------------
+disp('--- Final Targets ---');
+
+for i = 1:length(detected_ranges)
+
+r = detected_ranges(i);  
+v = abs(detected_velocity(i));  
+
+% Classification  
+if v > 25  
+    label = "Missile";  
+elseif v > 10  
+    label = "Fast Drone";  
+else  
+    label = "Slow Drone";  
+end  
+
+fprintf('Target %d → Range: %.2f m | Velocity: %.2f m/s | %s\n', ...  
+    i, r, v, label);
+
+end
+
+%% ---------------- MULTI-FRAME TRACKING ----------------
+num_frames = 10;
+
+tracked_ranges = zeros(num_frames, top_n);
+
+for frame = 1:num_frames
+
+% Simulate movement  
+current_ranges = target_range + target_velocity * frame;  
+
+% Add noise (measurement error)  
+measured_ranges = current_ranges + randn(size(current_ranges))*2;  
+
+tracked_ranges(frame,:) = measured_ranges;
+
+end
+
+% Plot tracking
+figure;
+hold on;
+
+for k = 1:top_n
+plot(1:num_frames, tracked_ranges(:,k), '-o');
+end
+
+title('Multi-Frame Target Tracking');
+xlabel('Frame Number');
+ylabel('Range (m)');
+legend('Target 1','Target 2','Target 3');
+grid on;
+
+%% ---------------- MULTI-TARGET KALMAN FILTER ----------------
+A = [1 1; 0 1];
+H = [1 0];
+Q = eye(2);
+R_k = 5;
+
+figure;
+hold on;
+
+for t = 1:top_n
+
+x = [detected_ranges(t); detected_velocity(t)];  
+P = eye(2);  
+
+estimates = [];  
+
+for k = 1:10  
+
+    % Prediction  
+    x = A * x;  
+    P = A * P * A' + Q;  
+
+    % Measurement (noisy)  
+    z = detected_ranges(t) + randn*3;  
+
+    % Update  
+    K = P * H' / (H * P * H' + R_k);  
+    x = x + K * (z - H * x);  
+    P = (eye(2) - K * H) * P;  
+
+    estimates = [estimates x];  
+end  
+
+plot(estimates(1,:), 'LineWidth',2);
+
+end
+
+title('Multi-Target Kalman Tracking');
+xlabel('Time Step');
+ylabel('Range (m)');
+grid on;             explain me this
